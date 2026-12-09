@@ -204,7 +204,7 @@ static int g_mode = 0;                /* formulário: 0 despesa, 1 receita, 2 me
 static int g_focus = -1;              /* campo com cursor: 0..3, GF_PROG ou -1 */
 static int g_editing_id = 0, g_gediting_id = 0;
 static int g_sel_entry = 0, g_sel_goal = 0;
-static int g_epending_delete = 0, g_gpending_delete = 0;
+static int g_epending_delete = 0, g_gpending_delete = 0, g_gpending_paid = 0;
 static int g_gprogress_id = 0;
 static float g_escroll, g_gscroll;
 static float g_wheel;
@@ -587,6 +587,7 @@ static void reload_goals(void)
 {
     g_ngoals = 0;
     g_gpending_delete = 0;
+    g_gpending_paid = 0;
     db_goal_list(g_db, on_goal, NULL);
     if (g_sel_goal && !find_goal(g_sel_goal)) g_sel_goal = 0;
     refresh_goal_progress();
@@ -726,8 +727,12 @@ static void follow_new_day(int old_today)
 
 static void set_mode(int m)
 {
-    if (g_editing_id > 0 && m >= 2) return;     /* editando um lançamento: só despesa/receita */
-    if (g_gediting_id > 0 && m < 2) return;     /* editando uma meta: só meta/dívida */
+    if (m < 0 || m > 3) return;
+
+    /* trocar entre lançamento e meta encerra a edição atual, em vez de deixar o formulário travado */
+    if (g_editing_id > 0 && m >= 2) { g_editing_id = 0; reset_form(); }
+    if (g_gediting_id > 0 && m < 2) { g_gediting_id = 0; reset_goal_form(); }
+
     if (m == g_mode) return;
     g_mode = m;
     g_focus = -1;
@@ -817,89 +822,237 @@ static int same_name(const char *a, const char *b)
 
 /* Meta ou dívida que um lançamento desta categoria alimenta, pelo nome:
  * uma despesa na categoria "Cartão" paga a dívida "Cartão"; uma receita conta para a meta de ganho de mesmo nome. */
-static const Goal *linked_goal(int entry_kind, const char *category, const char *date_iso)
+static const Goal *linked_goal(int entry_kind, const char *category)
 {
     int want = entry_kind == KIND_DESPESA ? GOAL_DIVIDA : GOAL_GANHO;
-    for (int i = 0; i < g_ngoals; i++) {
-        if (date_iso && strcmp(date_iso, g_goals[i].created) < 0) continue;     /* antes do início da meta: não conta */
-        if (g_goals[i].kind == want && same_name(g_goals[i].name, category)) return &g_goals[i];
-    }
+    for (int i = 0; i < g_ngoals; i++)
+        if (g_goals[i].kind == want && same_name(g_goals[i].name, category))
+            return &g_goals[i];
     return NULL;
 }
 
-/* Conta um lançamento como "feito":
- *  - se a categoria tem o nome de uma meta/dívida (despesa -> dívida, receita -> meta de ganho), é todo dela;
- *  - senão, uma receita se divide entre as metas de ganho ativas, na proporção da meta do dia de cada uma.
- * Refazer a cada edição mantém tudo certo se o valor, a data, a categoria ou o tipo mudarem. */
-static void allocate_entry(const Entry *e)
+/* Uma meta de ganho aceita receitas do próprio mês mesmo antes do "Contar desde".
+ * É o caso das receitas de 01 e 02/12 numa meta criada em 03/12. */
+static int accepts_date(const Goal *g, const char *date_iso)
+{
+    if (strcmp(date_iso, g->created) >= 0) return 1;
+    if (g->kind != GOAL_GANHO) return 0;
+    if (strncmp(date_iso, g->created, 7) != 0) return 0;     /* só no mesmo mês */
+
+    /* uma meta criada depois não "rouba" receitas de uma meta mais antiga */
+    for (int i = 0; i < g_ngoals; i++) {
+        if (&g_goals[i] == g || g_goals[i].kind != GOAL_GANHO) continue;
+        if (strcmp(g_goals[i].created, g->created) < 0) return 0;
+    }
+    return 1;
+}
+
+/* Quanto falta para a meta do dia, na data do lançamento:
+ * (o que falta agora + o que já foi feito naquele dia) / dias até o prazo, menos o que já foi feito. */
+static int64_t goal_day_need(const Goal *g, int entry_day)
+{
+    char iso[11];
+    int deadline_day, days_left;
+    int64_t done_on = 0, remaining, start, per, need;
+
+    if (g->done_cents >= g->target_cents) return 0;
+    if (date_to_days(g->deadline, &deadline_day) != 0) return 0;
+    days_left = deadline_day - entry_day + 1;
+    if (days_left <= 0) return 0;
+
+    days_to_date(entry_day, iso);
+    if (db_goal_done_on(g_db, g->id, iso, &done_on) != 0) done_on = 0;
+
+    remaining = g->target_cents - g->done_cents;
+    start = remaining + done_on;
+    if (start <= 0) return 0;
+    per = (start + days_left / 2) / days_left;
+    need = per - done_on;
+    if (need < 0) need = 0;
+    if (need > remaining) need = remaining;
+    return need;
+}
+
+/* Credita uma parte a uma meta, mantendo a cópia em memória em sincronia. */
+static int give_goal(int i, int64_t cents, const char *date_iso, int entry_id)
+{
+    int updated = 0;
+
+    if (cents <= 0 || i < 0 || i >= g_ngoals) return 0;
+    if (db_goal_add_progress(g_db, g_goals[i].id, cents, date_iso, entry_id, &updated) != 0 || !updated)
+        return 0;
+    g_goals[i].done_cents += cents;
+    return 1;
+}
+
+/* Reparte "left" entre os candidatos na proporção de w[], sem ultrapassar o que falta em cada meta. */
+static int give_proportional(const int *idx, int64_t *w, int n,
+                             int64_t *left, const char *date_iso, int entry_id)
+{
+    int any = 0;
+
+    for (int guard = 0; guard < 64 && *left > 0; guard++) {
+        int64_t total_w = 0, given = 0;
+        int last = -1;
+
+        for (int k = 0; k < n; k++) {
+            if (w[k] <= 0) continue;
+            if (g_goals[idx[k]].done_cents >= g_goals[idx[k]].target_cents) { w[k] = 0; continue; }
+            total_w += w[k];
+            last = k;
+        }
+        if (last < 0 || total_w <= 0) return any;
+
+        for (int k = 0; k < n; k++) {
+            int64_t rem, share;
+            if (w[k] <= 0) continue;
+            rem = g_goals[idx[k]].target_cents - g_goals[idx[k]].done_cents;
+            if (rem <= 0) { w[k] = 0; continue; }
+            share = (k == last) ? (*left - given) : (*left * w[k] / total_w);
+            if (share > rem) share = rem;
+            if (share <= 0) continue;
+            if (!give_goal(idx[k], share, date_iso, entry_id)) return any;
+            given += share;
+            any = 1;
+            if (share >= rem) w[k] = 0;
+        }
+        if (given <= 0) return any;
+        *left -= given;
+    }
+    return any;
+}
+
+/* Atribui o valor de um lançamento às metas/dívidas, supondo que ele ainda não tenha
+ * sido contado em nenhuma. Retorna 1 se algo foi atribuído.
+ *  - categoria com o nome de uma meta/dívida: é toda dela;
+ *  - receita genérica: primeiro cobre a meta do dia de cada meta/dívida (ganhos e dívidas);
+ *    o que sobrar paga dívidas vencidas, depois vai para as metas de ganho e, por fim,
+ *    para as demais dívidas. Assim, ao bater a meta do dia, as dívidas também são supridas. */
+static int distribute_amount(const Entry *e, int64_t amount)
 {
     const Goal *lg;
+    int entry_day = 0, any = 0, n = 0;
     int idx[64];
-    int64_t w[64], total = 0, left = e->amount_cents;
-    int n = 0;
+    int64_t need[64], total_need = 0, left, given;
 
-    db_entry_progress_clear(g_db, e->id);
-
+    if (amount <= 0) return 0;
     {
         char today_iso[11];
         days_to_date(g_today, today_iso);
-        if (strcmp(e->date, today_iso) > 0) return;     /* lançamento futuro: só conta quando o dia chegar */
+        if (strcmp(e->date, today_iso) > 0) return 0;   /* futuro: conta quando o dia chegar */
     }
+    if (date_to_days(e->date, &entry_day) != 0) return 0;
 
-    lg = linked_goal(e->kind, e->category, e->date);
+    lg = linked_goal(e->kind, e->category);
     if (lg) {
-        int updated = 0;
-        db_goal_add_progress(g_db, lg->id, e->amount_cents, e->date, e->id, &updated);
-        return;
-    }
-    if (e->kind != KIND_RECEITA) return;
+        int gi = (int)(lg - g_goals);
 
+        /* uma despesa anterior ao início da dívida não a paga */
+        if (e->kind == KIND_DESPESA && strcmp(e->date, lg->created) < 0) return 0;
+        /* uma receita anterior ao início da meta conta, desde que no mesmo mês */
+        if (e->kind == KIND_RECEITA && !accepts_date(lg, e->date)) return 0;
+        if (e->kind == KIND_DESPESA) {
+            /* a despesa pode ser maior que o que falta (ex.: o valor integral da dívida),
+             * mas só credita o que ainda falta para não passar da meta */
+            int64_t rem = lg->target_cents - lg->done_cents;
+            if (rem <= 0) return 0;
+            if (amount > rem) amount = rem;
+        }
+        return give_goal(gi, amount, e->date, e->id);
+    }
+    if (e->kind != KIND_RECEITA) return 0;
+
+    /* 1) o que cada meta/dívida ainda precisa para cumprir o dia */
     for (int i = 0; i < g_ngoals && n < 64; i++) {
-        Plan p;
-        plan_compute(&g_goals[i], g_today, &p);
-        if (g_goals[i].kind != GOAL_GANHO || !p.active || p.per_day <= 0) continue;
-        if (strcmp(e->date, g_goals[i].created) < 0) continue;          /* antes do início da meta */
+        int64_t nd;
+        if (!accepts_date(&g_goals[i], e->date)) continue;
+        nd = goal_day_need(&g_goals[i], entry_day);
+        if (nd <= 0) continue;
         idx[n] = i;
-        w[n] = p.per_day;
-        total += p.per_day;
+        need[n] = nd;
+        total_need += nd;
         n++;
     }
-    if (n == 0) return;
-
-    for (int k = 0; k < n; k++) {
-        int updated = 0;
-        int64_t share = (k == n - 1) ? left : e->amount_cents * w[k] / total;
-        left -= share;
-        if (share > 0) db_goal_add_progress(g_db, g_goals[idx[k]].id, share, e->date, e->id, &updated);
+    given = 0;
+    if (n > 0) {
+        int64_t cap = amount < total_need ? amount : total_need;
+        for (int k = 0; k < n; k++) {
+            int64_t share = (k == n - 1) ? (cap - given) : (cap * need[k] / total_need);
+            int64_t rem = g_goals[idx[k]].target_cents - g_goals[idx[k]].done_cents;
+            if (share > need[k]) share = need[k];
+            if (share > rem) share = rem;
+            if (share <= 0) continue;
+            if (give_goal(idx[k], share, e->date, e->id)) {
+                given += share;
+                any = 1;
+            }
+        }
     }
-}
+    left = amount - given;
+    if (left <= 0) return any;
 
-/* Meta ou dívida que o lançamento alimentaria, mas que só começa depois da data dele. */
-static const Goal *skipped_by_start(const Entry *e)
-{
-    for (int i = 0; i < g_ngoals; i++) {
-        const Goal *gl = &g_goals[i];
-        if (strcmp(e->date, gl->created) >= 0) continue;
-        if (e->kind == KIND_DESPESA ? (gl->kind == GOAL_DIVIDA && same_name(gl->name, e->category))
-                                    : (gl->kind == GOAL_GANHO))
-            return gl;
+    /* 2) sobra: dívidas vencidas (mais antigas primeiro), metas de ganho, demais dívidas */
+    for (int pass = 0; pass < 3 && left > 0; pass++) {
+        int cidx[64], cn = 0;
+        int64_t cw[64];
+
+        for (int i = 0; i < g_ngoals && cn < 64; i++) {
+            const Goal *g = &g_goals[i];
+            int dd = 0, overdue, wanted;
+            int64_t rem, w;
+
+            if (g->done_cents >= g->target_cents) continue;
+            if (!accepts_date(g, e->date)) continue;
+            overdue = (date_to_days(g->deadline, &dd) == 0 && dd < entry_day);
+            if (pass == 0) wanted = g->kind == GOAL_DIVIDA && overdue;
+            else if (pass == 1) wanted = g->kind == GOAL_GANHO;
+            else wanted = g->kind == GOAL_DIVIDA && !overdue;
+            if (!wanted) continue;
+
+            rem = g->target_cents - g->done_cents;
+            if (rem <= 0) continue;
+            w = goal_day_need(g, entry_day);
+            if (w <= 0) w = rem;
+            cidx[cn] = i;
+            cw[cn] = w;
+            cn++;
+        }
+        if (cn == 0) continue;
+
+        if (pass == 0) {
+            /* ordena as dívidas vencidas pela data limite e paga a mais antiga primeiro */
+            for (int a = 1; a < cn; a++) {
+                int ci = cidx[a], da = 0, db2;
+                int64_t cwi = cw[a];
+                int b = a - 1;
+                date_to_days(g_goals[ci].deadline, &da);
+                while (b >= 0) {
+                    date_to_days(g_goals[cidx[b]].deadline, &db2);
+                    if (db2 <= da) break;
+                    cidx[b + 1] = cidx[b];
+                    cw[b + 1] = cw[b];
+                    b--;
+                }
+                cidx[b + 1] = ci;
+                cw[b + 1] = cwi;
+            }
+            for (int k = 0; k < cn && left > 0; k++) {
+                int64_t rem = g_goals[cidx[k]].target_cents - g_goals[cidx[k]].done_cents;
+                int64_t share = left < rem ? left : rem;
+                if (share > 0 && give_goal(cidx[k], share, e->date, e->id)) {
+                    left -= share;
+                    any = 1;
+                }
+            }
+        } else if (give_proportional(cidx, cw, cn, &left, e->date, e->id)) {
+            any = 1;
+        }
     }
-    return NULL;
+    return any;
 }
 
-/* Se o lançamento não entrou em nenhuma meta por ser anterior ao início dela, diz isso (em vez de ficar calado). */
-static void note_if_before_start(const Entry *e)
-{
-    const Goal *sk = skipped_by_start(e);
-    char br[11], text[160];
-    int has = 0;
-
-    if (!sk || db_entry_has_progress(g_db, e->id, &has) != 0 || has) return;
-    iso_to_br(sk->created, br);
-    snprintf(text, sizeof text, "Salvo, mas a data é anterior ao início de \"%.24s\" (%s), então não conta nela. Mude \"Contar desde\" para incluir.",
-             sk->name, br);
-    set_msg(text, (Color){ 200, 110, 30, 255 });
-}
+/* Refaz a distribuição do dia informado em diante (o gasto de cada dia abate a receita daquele dia). */
+static void reallocate_from(int from_day);
 
 static void save_entry(void)
 {
@@ -910,31 +1063,37 @@ static void save_entry(void)
     date_to_days(e.date, &day);
 
     if (g_editing_id > 0) {
+        Entry old;
+        int have_old = db_entry_get(g_db, g_editing_id, &old) == 0;
         int updated = 0;
         e.id = g_editing_id;
         if (db_update(g_db, &e, &updated) != 0) {
             set_msg("Erro ao atualizar no banco de dados.", C_RED);
             return;
         }
-        if (updated) allocate_entry(&e);
+        if (updated) {
+            int from = day, old_day = 0;
+            db_entry_progress_clear(g_db, e.id);      /* o lançamento mudou de data/valor */
+            if (have_old && date_to_days(old.date, &old_day) == 0 && old_day < from)
+                from = old_day;
+            reallocate_from(from);
+        }
         g_editing_id = 0;
         g_focus = -1;
         reset_form();
         set_msg(updated ? "Lançamento atualizado." : "Esse lançamento não existe mais.",
                 updated ? C_GREEN : C_RED);
-        if (updated) note_if_before_start(&e);
     } else {
         if (db_add(g_db, &e) != 0) {
             set_msg("Erro ao salvar no banco de dados.", C_RED);
             return;
         }
         e.id = (int)db_last_insert_id(g_db);
-        allocate_entry(&e);
+        reallocate_from(day);
         g_fields[F_AMOUNT].text[0] = '\0';
         g_fields[F_DESC].text[0] = '\0';
         g_focus = F_AMOUNT;
         set_msg("Lançamento salvo.", C_GREEN);
-        note_if_before_start(&e);
     }
 
     reload_goals();          /* o que a receita somou às metas aparece no "Fazer por dia" */
@@ -962,6 +1121,7 @@ static void start_goal_edit(const Goal *src)
     g_gediting_id = gl.id;
     g_mode = 2 + gl.kind;
     g_gpending_delete = 0;
+    g_gpending_paid = 0;
 
     snprintf(g_gfields[GF_NAME].text, sizeof g_gfields[GF_NAME].text, "%s", gl.name);
     snprintf(g_gfields[GF_TARGET].text, sizeof g_gfields[GF_TARGET].text, "%lld,%02lld",
@@ -1050,7 +1210,8 @@ static void save_goal(void)
     reset_goal_form();
     g_focus = -1;
     reload_goals();
-    sync_linked_entries();
+    reallocate_from(0);       /* metas/dívidas novas ou alteradas recebem os lançamentos existentes */
+    reload_goals();
 }
 
 static Entry *s_all;
@@ -1069,40 +1230,189 @@ static void on_all_entry(const Entry *e, void *user)
     s_all[s_nall++] = *e;
 }
 
-/* Lançamentos cuja categoria tem o nome de uma meta ou dívida contam como feito dela, a partir do dia em
- * que ela foi criada e até hoje. Só entra o que ainda não foi contado, então rodar de novo não duplica. */
-static void sync_linked_entries(void)
+static void load_all_entries(void)
 {
-    char today_iso[11];
-    int changed = 0;
-
-    days_to_date(g_today, today_iso);
-
-    /* início movido para mais tarde: lançamentos anteriores a ele deixam de contar */
-    for (int i = 0; i < g_ngoals; i++)
-        if (g_goals[i].created[0]) db_goal_unlink_entries_before(g_db, g_goals[i].id, g_goals[i].created);
-
     s_nall = 0;
     db_entry_list_all(g_db, on_all_entry, NULL);
+}
 
+static int day_cmp(const void *a, const void *b)
+{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+/* Atribui um dia inteiro. O gasto do dia abate a receita do dia antes de ela ser contada
+ * nas metas; despesas na categoria de uma dívida também pagam essa dívida. */
+static void allocate_day(int day)
+{
+    int64_t exp_total = 0, rev_total = 0, reduction = 0, assigned = 0;
+    int nrev = 0, k = 0;
+
+    if (day > g_today) return;
+
+    /* 1) despesas na categoria de uma dívida pagam essa dívida */
     for (int i = 0; i < s_nall; i++) {
         const Entry *e = &s_all[i];
-        const Goal *lg = linked_goal(e->kind, e->category, e->date);
-        int has = 0, updated = 0;
+        const Goal *lg;
+        int d = 0;
 
-        if (!lg || strcmp(e->date, lg->created) < 0 || strcmp(e->date, today_iso) > 0) continue;
-        if (db_entry_has_progress(g_db, e->id, &has) != 0 || has) continue;
-        if (db_goal_add_progress(g_db, lg->id, e->amount_cents, e->date, e->id, &updated) == 0 && updated)
-            changed = 1;
+        if (date_to_days(e->date, &d) != 0 || d != day) continue;
+        if (e->kind != KIND_DESPESA) continue;
+        lg = linked_goal(KIND_DESPESA, e->category);
+        if (lg && strcmp(e->date, lg->created) >= 0)
+            distribute_amount(e, e->amount_cents);
     }
-    reload_goals();            /* (também refaz o histórico, pois o início pode ter mudado) */
-    (void)changed;
+
+    /* 2) gasto total do dia (todas as despesas) e receita total */
+    for (int i = 0; i < s_nall; i++) {
+        const Entry *e = &s_all[i];
+        int d = 0;
+
+        if (date_to_days(e->date, &d) != 0 || d != day) continue;
+        if (e->kind == KIND_DESPESA) {
+            exp_total += e->amount_cents;
+        } else {
+            rev_total += e->amount_cents;
+            nrev++;
+        }
+    }
+    if (rev_total <= 0) return;
+
+    reduction = exp_total < rev_total ? exp_total : rev_total;
+
+    /* 3) a receita entra já líquida do gasto do dia */
+    for (int i = 0; i < s_nall && k < nrev; i++) {
+        const Entry *e = &s_all[i];
+        int d = 0;
+        int64_t red, amount;
+
+        if (date_to_days(e->date, &d) != 0 || d != day || e->kind != KIND_RECEITA) continue;
+        red = (k == nrev - 1) ? (reduction - assigned)
+                              : (reduction * e->amount_cents / rev_total);
+        if (red < 0) red = 0;
+        if (red > e->amount_cents) red = e->amount_cents;
+        if (assigned + red > reduction) red = reduction - assigned;
+        if (red < 0) red = 0;
+        assigned += red;
+        amount = e->amount_cents - red;
+        if (amount > 0) distribute_amount(e, amount);
+        k++;
+    }
+}
+
+static void clear_day_entries(int day)
+{
+    for (int i = 0; i < s_nall; i++) {
+        int d = 0;
+        if (date_to_days(s_all[i].date, &d) != 0 || d != day) continue;
+        db_entry_progress_clear(g_db, s_all[i].id);
+    }
+}
+
+/* Refaz do dia informado em diante, em ordem, para o que foi feito num dia continuar
+ * batendo com a meta dos dias seguintes. */
+static void reallocate_from(int from_day)
+{
+    int *days, nd = 0;
+
+    load_all_entries();
+    days = malloc((size_t)(s_nall > 0 ? s_nall : 1) * sizeof *days);
+    if (!days) return;
+
+    for (int i = 0; i < s_nall; i++) {
+        int d = 0, seen = 0;
+        if (date_to_days(s_all[i].date, &d) != 0) continue;
+        if (d < from_day || d > g_today) continue;
+        for (int j = 0; j < nd; j++) if (days[j] == d) { seen = 1; break; }
+        if (!seen) days[nd++] = d;
+    }
+    if (nd == 0) { free(days); return; }
+    qsort(days, (size_t)nd, sizeof *days, day_cmp);
+
+    if (sqlite3_exec(g_db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) { free(days); return; }
+
+    /* tira tudo o que esses dias somaram e recarrega os totais antes de redistribuir */
+    for (int j = 0; j < nd; j++) clear_day_entries(days[j]);
+    reload_goals();
+
+    for (int j = 0; j < nd; j++) {
+        char iso[11];
+        allocate_day(days[j]);
+        days_to_date(days[j], iso);
+        db_day_done_set(g_db, iso);
+    }
+    if (sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
+        sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
+    free(days);
+}
+
+/* Dias novos (por exemplo, um lançamento futuro que chegou) ainda não distribuídos. */
+static void sync_linked_entries(void)
+{
+    int start = 0, found = 0;
+
+    load_all_entries();
+    for (int i = 0; i < s_nall; i++) {
+        char iso[11];
+        int d = 0, done = 0;
+
+        if (date_to_days(s_all[i].date, &d) != 0 || d > g_today) continue;
+        days_to_date(d, iso);
+        if (db_day_done_get(g_db, iso, &done) != 0 || done) continue;
+        if (!found || d < start) { start = d; found = 1; }
+    }
+    if (found) reallocate_from(start);
+    reload_goals();
+}
+
+/* Refaz uma única vez a distribuição de todos os lançamentos, agora abatendo o gasto de
+ * cada dia da receita daquele dia. O "PRAGMA user_version" evita repetir a cada abertura. */
+static void migrate_entry_progress(void)
+{
+    int version = 0, *days, nd = 0;
+
+    if (db_user_version(g_db, &version) != 0 || version >= 3) return;
+    if (db_reset_entry_progress(g_db) != 0) return;
+
+    reload_goals();
+    load_all_entries();
+
+    days = malloc((size_t)(s_nall > 0 ? s_nall : 1) * sizeof *days);
+    if (!days) return;
+    for (int i = 0; i < s_nall; i++) {
+        int d = 0, seen = 0;
+        if (date_to_days(s_all[i].date, &d) != 0 || d > g_today) continue;
+        for (int j = 0; j < nd; j++) if (days[j] == d) { seen = 1; break; }
+        if (!seen) days[nd++] = d;
+    }
+    qsort(days, (size_t)nd, sizeof *days, day_cmp);
+
+    /* tudo numa transação só: se o programa for fechado no meio nada fica pela metade
+     * e a migração roda de novo na próxima abertura */
+    if (sqlite3_exec(g_db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK) { free(days); return; }
+
+    for (int j = 0; j < nd; j++) {
+        char iso[11];
+        allocate_day(days[j]);
+        days_to_date(days[j], iso);
+        db_day_done_set(g_db, iso);
+    }
+
+    if (db_set_user_version(g_db, 3) != 0 || sqlite3_exec(g_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(g_db, "ROLLBACK;", NULL, NULL, NULL);
+        free(days);
+        return;
+    }
+    free(days);
+    reload_goals();
 }
 
 static void start_progress(int id)
 {
     g_gprogress_id = id;
     g_gpending_delete = 0;
+    g_gpending_paid = 0;
     g_gprog.text[0] = '\0';
     g_gprog.cursor = 0;
     g_focus = GF_PROG;
@@ -1128,6 +1438,118 @@ static void confirm_progress(void)
             updated ? C_GREEN : C_RED);
     cancel_progress();
     reload_goals();
+}
+
+/* Soma das despesas de quitação já registradas para esta dívida. */
+static int64_t quit_paid_cents(const Goal *gl)
+{
+    sqlite3_stmt *st;
+    int64_t sum = 0;
+    const char *sql =
+        "SELECT COALESCE(SUM(amount_cents), 0) FROM entries "
+        "WHERE kind = ? AND category = ? AND description = ?;";
+
+    if (sqlite3_prepare_v2(g_db, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+    sqlite3_bind_int(st, 1, KIND_DESPESA);
+    sqlite3_bind_text(st, 2, gl->name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, "Quitação", -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW)
+        sum = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return sum;
+}
+
+/* Quitações já registradas para esta dívida (descrição "Quitação"): guarda os ids em ids[]
+ * e devolve, em min_day, a data mais antiga (-1 se não existe nenhuma). */
+static int quit_entries(const Goal *gl, int *ids, int max, int *min_day)
+{
+    sqlite3_stmt *st;
+    int n = 0;
+
+    *min_day = -1;
+    if (sqlite3_prepare_v2(g_db,
+            "SELECT id, date FROM entries WHERE kind = ? AND category = ? AND description = ?;",
+            -1, &st, NULL) != SQLITE_OK)
+        return 0;
+    sqlite3_bind_int(st, 1, KIND_DESPESA);
+    sqlite3_bind_text(st, 2, gl->name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, "Quitação", -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *txt = sqlite3_column_text(st, 1);
+        int d = 0;
+
+        if (ids && n < max) ids[n] = sqlite3_column_int(st, 0);
+        n++;
+        if (txt && date_to_days((const char *)txt, &d) == 0 && (*min_day < 0 || d < *min_day))
+            *min_day = d;
+    }
+    sqlite3_finalize(st);
+    return n;
+}
+
+/* Registra a quitação no dia que está sendo exibido (hoje, se nenhum dia estiver selecionado):
+ * uma despesa com o nome da dívida e o valor integral. A despesa paga a dívida (categoria igual
+ * ao nome) e abate a receita daquele dia. Se já havia uma quitação em outro dia, ela muda de dia. */
+static void mark_goal_paid(int id)
+{
+    const Goal *gl = find_goal(id);
+    Entry e;
+    int ids[256], n, min_day, day, from, start = 0;
+    char iso[11], br[11], money[48], msg[128];
+
+    if (!gl || gl->kind != GOAL_DIVIDA) return;
+    if (strlen(gl->name) >= sizeof e.category) {
+        set_msg("O nome da dívida é longo demais para registrar o pagamento.", C_RED);
+        return;
+    }
+
+    day = progress_day();
+    if (date_to_days(gl->created, &start) == 0 && day < start) {
+        set_msg("A dívida começa depois desse dia. Ajuste o início em Editar.", C_RED);
+        return;
+    }
+    days_to_date(day, iso);
+    iso_to_br(iso, br);
+
+    n = quit_entries(gl, ids, (int)(sizeof ids / sizeof *ids), &min_day);
+    if (n == 1 && min_day == day &&
+        quit_paid_cents(gl) == gl->target_cents && gl->done_cents >= gl->target_cents) {
+        set_msg("Essa dívida já está quitada nesse dia.", C_MUTED);
+        return;
+    }
+
+    /* uma dívida é paga uma única vez: a quitação existente é refeita no dia escolhido */
+    for (int i = 0; i < n && i < (int)(sizeof ids / sizeof *ids); i++) {
+        int removed = 0;
+        db_delete(g_db, ids[i], &removed);
+    }
+
+    memset(&e, 0, sizeof e);
+    snprintf(e.date, sizeof e.date, "%s", iso);
+    snprintf(e.category, sizeof e.category, "%s", gl->name);
+    snprintf(e.description, sizeof e.description, "%s", "Quitação");
+    e.amount_cents = gl->target_cents;      /* o valor integral da dívida */
+    e.kind = KIND_DESPESA;
+
+    if (db_add(g_db, &e) != 0) {
+        set_msg("Erro ao registrar o pagamento.", C_RED);
+        return;
+    }
+
+    from = (min_day >= 0 && min_day < day) ? min_day : day;
+    reallocate_from(from);
+    reload_goals();
+    reload();
+    set_sel(day);
+
+    format_money(gl->target_cents, money, sizeof money);
+    if (n > 0 && min_day != day)
+        snprintf(msg, sizeof msg, "Quitação de %s movida para %s.", money, br);
+    else if (n > 0)
+        snprintf(msg, sizeof msg, "Quitação de %s ajustada em %s.", money, br);
+    else
+        snprintf(msg, sizeof msg, "Dívida paga: despesa de %s registrada em %s.", money, br);
+    set_msg(msg, C_GREEN);
 }
 
 /* Botão "+" de uma categoria: prepara um novo lançamento nela, com a data de hoje. */
@@ -1342,6 +1764,17 @@ static void draw_value_row(float y, const char *label, int64_t cents, Color c)
     draw_text_right(buf, 300, y, 18, c);
 }
 
+/* Soma das despesas lançadas num dia (só o total, sem separar categorias). */
+static int64_t day_expense_total(int day)
+{
+    char iso[11];
+    int64_t total = 0;
+
+    days_to_date(day, iso);
+    if (db_day_total(g_db, iso, KIND_DESPESA, &total) != 0) total = 0;
+    return total;
+}
+
 /* "Ganhos: R$ 40,00 de R$ 72,46" (ou só o feito, em dias passados) */
 static void draw_kind_line(float y, const char *label, int64_t target, int64_t done, int show_target)
 {
@@ -1350,7 +1783,10 @@ static void draw_kind_line(float y, const char *label, int64_t target, int64_t d
     draw_text(label, 32, y, 12, C_MUTED);
     format_money(done, a, sizeof a);
     if (!show_target) snprintf(buf, sizeof buf, "%s", a);
-    else if (target == 0 && done == 0) snprintf(buf, sizeof buf, "sem meta");
+    else if (target == 0) {
+        if (done > 0) snprintf(buf, sizeof buf, "%s", a);
+        else snprintf(buf, sizeof buf, "sem meta");
+    }
     else {
         format_money(target, b, sizeof b);
         snprintf(buf, sizeof buf, "%s de %s", a, b);
@@ -1358,10 +1794,17 @@ static void draw_kind_line(float y, const char *label, int64_t target, int64_t d
     draw_text_right(buf, 300, y, 12, (target > 0 && done >= target) ? C_GREEN : C_TEXT);
 }
 
+/* O que falta num dia: a parte da meta ainda não feita mais as despesas do dia. */
+static int64_t day_missing(int64_t meta, int64_t feito, int64_t desp)
+{
+    return (meta > feito ? meta - feito : 0) + desp;
+}
+
 static void draw_day_panel(void)
 {
     int day = effective_day();
     int64_t tg = 0, td = 0, dg = 0, dd = 0;
+    int64_t desp = day_expense_total(day);
     char iso[11], br[11], title[48];
 
     DrawRectangleRec((Rectangle){ 16, 534, 300, 178 }, C_PANEL);
@@ -1373,34 +1816,49 @@ static void draw_day_panel(void)
     draw_text_right(title, 300, 546, 13, C_TEXT);
 
     if (g_ngoals == 0) {
-        draw_text("Cadastre uma meta ou dívida para", 32, 590, 13, C_MUTED);
-        draw_text("ver o que fazer em cada dia.", 32, 610, 13, C_MUTED);
+        draw_text("Cadastre uma meta ou dívida para", 32, 570, 13, C_MUTED);
+        draw_text("ver o que fazer em cada dia.", 32, 590, 13, C_MUTED);
+        draw_value_row(628, "Despesas do dia", desp, desp > 0 ? C_RED : C_MUTED);
         return;
     }
 
     day_totals(day, &tg, &td, &dg, &dd);
 
     int64_t meta = tg + td, feito = dg + dd;
-    int64_t falta = (tg > dg ? tg - dg : 0) + (td > dd ? td - dd : 0);
-    int64_t credit = (dg < tg ? dg : tg) + (dd < td ? dd : td);
+    /* as despesas do dia entram no que falta, além da meta ainda não feita */
+    int64_t falta = day_missing(meta, feito, desp);
+    int64_t credit = feito < meta ? feito : meta;
+    int past = day < g_today;
+    int future = day > g_today;
 
-    draw_value_row(566, "Meta do dia", meta, C_TEXT);
-    draw_value_row(590, "Já feito", feito, C_GREEN);
+    draw_value_row(562, "Meta do dia", meta, C_TEXT);
+    draw_value_row(584, "Despesas do dia", desp, desp > 0 ? C_RED : C_MUTED);
+    draw_value_row(606, "Feito", feito, C_GREEN);
     if (meta == 0) {
-        draw_text("Falta", 32, 619, 13, C_MUTED);
-        draw_text_right(day < g_today ? "sem meta nesse dia" : "nenhuma meta ativa", 300, 620, 13, C_MUTED);
+        if (past || future) draw_text("Sem meta nesse dia.", 32, 633, 13, C_MUTED);
+        else {
+            draw_text("Falta", 32, 633, 13, C_MUTED);
+            draw_text_right("nenhuma meta ativa", 300, 628, 13, C_MUTED);
+        }
+    } else if (past) {
+        if (falta == 0) {
+            draw_text("Status", 32, 633, 13, C_MUTED);
+            draw_text_right("Completo", 300, 628, 18, C_GREEN);
+        } else {
+            draw_value_row(628, "Faltou", falta, C_RED);
+        }
     } else if (falta == 0) {
-        draw_text("Falta", 32, 619, 13, C_MUTED);
-        draw_text_right("Meta cumprida!", 300, 614, 18, C_GREEN);
+        draw_text("Falta", 32, 633, 13, C_MUTED);
+        draw_text_right("Meta cumprida!", 300, 628, 18, C_GREEN);
     } else {
-        draw_value_row(614, "Falta", falta, C_BLUE);
+        draw_value_row(628, future ? "A fazer" : "Falta", falta, future ? C_MUTED : C_BLUE);
     }
 
-    DrawRectangle(32, 646, 268, 8, C_BORDER);
+    DrawRectangle(32, 650, 268, 8, C_BORDER);
     if (meta > 0)
-        DrawRectangle(32, 646, (int)(268.0 * (double)credit / (double)meta), 8, falta == 0 ? C_GREEN : C_BLUE);
+        DrawRectangle(32, 650, (int)(268.0 * (double)credit / (double)meta), 8, falta == 0 ? C_GREEN : C_BLUE);
 
-    draw_kind_line(662, "Ganhos", tg, dg, 1);
+    draw_kind_line(664, "Ganhos", tg, dg, 1);
     draw_kind_line(680, "Dívidas", td, dd, 1);
 }
 
@@ -1455,14 +1913,12 @@ static void draw_form(void)
     else           draw_text(editing ? "Editar lançamento" : "Novo lançamento", 32, 82, 18, editing ? C_BLUE : C_TEXT);
 
     for (int i = 0; i < 4; i++) {
-        int allowed = !((g_editing_id > 0 && i >= 2) || (g_gediting_id > 0 && i < 2));
         Color c = i == g_mode ? mode_colors[i] : C_GRAY;
-        if (!allowed) c = (Color){ 205, 210, 220, 255 };
-        if (button(mode_rects[i], mode_names[i], c, 14, allowed)) set_mode(i);
+        if (button(mode_rects[i], mode_names[i], c, 14, 1)) set_mode(i);
     }
 
     for (int i = 0; i < nf; i++) {
-        const Goal *lk = (!goal_mode && i == F_CATEGORY) ? linked_goal(g_mode, arr[i].text, NULL) : NULL;
+        const Goal *lk = (!goal_mode && i == F_CATEGORY) ? linked_goal(g_mode, arr[i].text) : NULL;
         if (lk) {
             char lbl[160], fit[160];
             snprintf(lbl, sizeof lbl, "Conta para %s: %s", lk->kind == GOAL_DIVIDA ? "a dívida" : "a meta", lk->name);
@@ -1601,7 +2057,7 @@ static void draw_cal_month(int y, int m)
         int is_today = (dn == g_today), is_sel = (g_sel_active && dn == g_cal_sel);
         int64_t tg = 0, td = 0, fg = g_prog_gain[day], fd = g_prog_debt[day];
         const Color c_below_cell = { 225, 140, 50, 255 };      /* dia passado que ficou abaixo da meta */
-        char buf[64], num[48];
+        char buf[64], num[48], fitted[64];
 
         DrawRectangleRec(r, hover ? (Color){ 232, 240, 252, 255 }
                                   : (is_today ? (Color){ 238, 244, 255, 255 } : (Color){ 248, 249, 252, 255 }));
@@ -1612,13 +2068,13 @@ static void draw_cal_month(int y, int m)
         snprintf(num, sizeof num, "%d", day);
         draw_text(num, r.x + 5, r.y + 4, 13, is_today ? C_BLUE : C_TEXT);
 
-        /* três linhas sempre na mesma ordem: Meta, Feito, Falta (ganhos e dívidas somados);
+        /* três linhas sempre na mesma ordem: Meta, Feito, situação (ganhos e dívidas somados);
          * dias passados mostram a meta que valia naquele dia */
         if (dn >= g_today) plan_totals(g_goals, g_ngoals, g_today, dn, dn, &tg, &td);
         else { tg = g_pmeta_gain[day]; td = g_pmeta_debt[day]; }
         {
             int64_t meta = tg + td, feito = fg + fd;
-            int64_t falta = (tg > fg ? tg - fg : 0) + (td > fd ? td - fd : 0);
+            int64_t falta = meta > feito ? meta - feito : 0;
 
             if (meta > 0) {
                 fmt_num(meta, num, sizeof num);
@@ -1630,11 +2086,13 @@ static void draw_cal_month(int y, int m)
                 draw_text(buf, r.x + 5, r.y + 29, 11, feito > 0 ? C_GREEN : C_MUTED);
 
                 if (falta == 0) {
-                    draw_text("Cumprida", r.x + 5, r.y + 41, 11, C_GREEN);
+                    draw_text(dn < g_today ? "Completo" : "Cumprida", r.x + 5, r.y + 41, 11, C_GREEN);
                 } else {
                     fmt_num(falta, num, sizeof num);
-                    snprintf(buf, sizeof buf, "Falta %s", num);
-                    draw_text(buf, r.x + 5, r.y + 41, 11, dn < g_today ? c_below_cell : C_BLUE);
+                    snprintf(buf, sizeof buf, dn < g_today ? "Faltou %s"
+                                             : (dn > g_today ? "A fazer %s" : "Falta %s"), num);
+                    fit_text(buf, 11, r.width - 10, fitted, sizeof fitted);
+                    draw_text(fitted, r.x + 5, r.y + 41, 11, dn < g_today ? c_below_cell : C_BLUE);
                 }
             } else if (feito > 0) {                         /* houve valor registrado, mas não havia meta nesse dia */
                 fmt_num(feito, num, sizeof num);
@@ -1653,15 +2111,38 @@ static void draw_cal_month(int y, int m)
     draw_plan_line(344, 516, 14, "Plano do mês:", mg, md);
 }
 
+/* Meta de uma meta/dívida num dia: o plano para hoje/futuro, o histórico para dias passados. */
+static int64_t goal_day_meta(int i, int day)
+{
+    const Goal *gl = &g_goals[i];
+
+    if (day >= g_today) return plan_amount(gl, g_today, day, day);
+    if (i < g_gdatacap) {
+        const GoalData *gd = &g_gdata[i];
+        DayRec r;
+        if (plan_day_record(gl, g_today, gd->ld, gd->lc, gd->nlog, gd->sd, gd->st, gd->nsnap, day, &r))
+            return r.target;
+    }
+    return 0;
+}
+
 static void draw_cal_day(void)
 {
     const float x_meta = 690, x_feito = 810, x_falta = 930;
     int day = effective_day();
     int y, m, d;
     char head[96], mn[16], buf[160], money[48];
-    int64_t sum_meta = 0, sum_feito = 0, sum_falta = 0;
+    int64_t sum_meta = 0, sum_feito = 0;
+    int64_t desp = day_expense_total(day);
+    int64_t meta_total = 0, share_cum = 0, share_paid = 0;
+    int past = day < g_today;
     float yy = 226;
     int shown = 0, hidden = 0;
+
+    for (int i = 0; i < g_ngoals; i++) {
+        int64_t mm = goal_day_meta(i, day);
+        if (mm > 0) meta_total += mm;       /* base para dividir a despesa entre as metas */
+    }
 
     days_to_ymd(day, &y, &m, &d);
     snprintf(mn, sizeof mn, "%s", g_months[m - 1]);
@@ -1675,28 +2156,30 @@ static void draw_cal_day(void)
     draw_text("O que fazer neste dia", 344, 170, 16, C_TEXT);
     draw_text_right("Meta do dia", x_meta, 202, 12, C_MUTED);
     draw_text_right("Já feito", x_feito, 202, 12, C_MUTED);
-    draw_text_right("Falta", x_falta, 202, 12, C_MUTED);
+    draw_text_right(past ? "Faltou" : (day > g_today ? "A fazer" : "Falta"), x_falta, 202, 12, C_MUTED);
     DrawRectangle(344, 220, 586, 1, C_BORDER);
 
     for (int i = 0; i < g_ngoals; i++) {
         const Goal *gl = &g_goals[i];
-        int64_t meta = 0;
+        int64_t meta = goal_day_meta(i, day);
         int64_t feito = gl->done_day_cents;
+        int64_t share = 0;
 
-        if (day >= g_today) {
-            meta = plan_amount(gl, g_today, day, day);
-        } else if (i < g_gdatacap) {
-            const GoalData *gd = &g_gdata[i];
-            DayRec r;
-            if (plan_day_record(gl, g_today, gd->ld, gd->lc, gd->nlog, gd->sd, gd->st, gd->nsnap, day, &r))
-                meta = r.target;
-        }
-        int64_t falta = meta > feito ? meta - feito : 0;
         if (meta <= 0 && feito <= 0) continue;
+
+        /* parte da despesa do dia que cabe a esta meta, proporcional à meta dela */
+        if (meta_total > 0 && desp > 0) {
+            int64_t upto;
+            share_cum += meta;
+            upto = desp * share_cum / meta_total;
+            share = upto - share_paid;
+            share_paid = upto;
+        }
+
+        int64_t falta = day_missing(meta, feito, share);
 
         sum_meta += meta;
         sum_feito += feito;
-        sum_falta += falta;
         if (shown >= 8) { hidden++; continue; }
 
         DrawRectangle(344, (int)yy, 3, 20, gl->kind == GOAL_GANHO ? C_GREEN : C_RED);
@@ -1710,7 +2193,7 @@ static void draw_cal_day(void)
             format_money(meta, money, sizeof money);
             draw_text_right(money, x_meta, yy + 2, 14, C_TEXT);
             if (falta == 0) {
-                draw_text_right("Cumprida", x_falta, yy + 2, 14, C_GREEN);
+                draw_text_right(past ? "Completo" : "Cumprida", x_falta, yy + 2, 14, C_GREEN);
             } else {
                 format_money(falta, money, sizeof money);
                 draw_text_right(money, x_falta, yy + 2, 14, day < g_today ? C_RED : C_BLUE);
@@ -1734,12 +2217,13 @@ static void draw_cal_day(void)
         draw_text_right("-", x_meta, 452, 15, C_MUTED);
         draw_text_right("-", x_falta, 452, 15, C_MUTED);
     } else {
+        int64_t falta_dia = day_missing(sum_meta, sum_feito, desp);   /* igual ao painel */
         format_money(sum_meta, money, sizeof money);
         draw_text_right(money, x_meta, 452, 15, C_TEXT);
-        if (sum_falta == 0) {
-            draw_text_right("Cumprida", x_falta, 452, 15, C_GREEN);
+        if (falta_dia == 0) {
+            draw_text_right(past ? "Completo" : "Cumprida", x_falta, 452, 15, C_GREEN);
         } else {
-            format_money(sum_falta, money, sizeof money);
+            format_money(falta_dia, money, sizeof money);
             draw_text_right(money, x_falta, 452, 15, day < g_today ? C_RED : C_BLUE);
         }
     }
@@ -1788,7 +2272,7 @@ static void draw_calendar(void)
             if (i == 2 && !g_sel_active) set_sel(g_today);     /* a visão Dia precisa de um dia */
         }
 
-    draw_text_right("Cada dia: Meta, Feito, Falta · quadrado = lançamento", 932, 90, 12, C_MUTED);
+    draw_text_right("Cada dia: Meta, Feito e situação · quadrado = lançamento", 932, 90, 12, C_MUTED);
 
     days_to_ymd(g_cal_sel, &y, &m, &d);
     if (g_cal_view == 0) draw_cal_year(y);
@@ -1946,6 +2430,7 @@ static void draw_goals_panel(void)
         if (in_view && CheckCollisionPointRec(m, rr) && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
             g_sel_goal = (g_sel_goal == gl->id) ? 0 : gl->id;     /* seleciona: o calendário destaca os dias dela */
             g_gpending_delete = 0;
+            g_gpending_paid = 0;
             if (g_gprogress_id) cancel_progress();
         }
     }
@@ -1988,18 +2473,47 @@ static void draw_goals_panel(void)
             g_sel_goal = 0;
             g_gpending_delete = 0;
             reload_goals();
+            reallocate_from(0);        /* o que ia para a meta apagada volta a ser dividido */
+            reload_goals();
         } else if (no) {
             g_gpending_delete = 0;
+        }
+    } else if (g_gpending_paid) {
+        char iso[11], br[11], buf[64];
+
+        days_to_date(progress_day(), iso);
+        iso_to_br(iso, br);
+        snprintf(buf, sizeof buf, "Quitar integral em %s?", br);
+        draw_text(buf, 976, 342, 12, C_GREEN);
+        int yes = button((Rectangle){ 976, 356, 62, 32 }, "Sim", C_GREEN, 14, 1);
+        int no = button((Rectangle){ 1046, 356, 62, 32 }, "Não", C_GRAY, 14, 1);
+        if (yes) {
+            int id = g_gpending_paid;
+            g_gpending_paid = 0;
+            mark_goal_paid(id);
+        } else if (no) {
+            g_gpending_paid = 0;
         }
     } else if (g_sel_goal) {
         const Goal *sg = find_goal(g_sel_goal);
         Color accent = sg && sg->kind == GOAL_DIVIDA ? C_RED : C_GREEN;
-        int b_val = button((Rectangle){ 976, 350, 86, 32 }, "+ Valor", accent, 14, 1);
-        int b_edit = button((Rectangle){ 1070, 350, 80, 32 }, "Editar", C_BLUE, 14, 1);
-        int b_del = button((Rectangle){ 1158, 350, 86, 32 }, "Apagar", C_GRAY, 14, 1);
-        if (b_val) start_progress(g_sel_goal);
-        else if (b_edit) { if (sg) start_goal_edit(sg); }
-        else if (b_del) g_gpending_delete = g_sel_goal;
+        if (sg && sg->kind == GOAL_DIVIDA) {
+            int b_val = button((Rectangle){ 976, 350, 70, 32 }, "+ Valor", accent, 14, 1);
+            int b_paid = button((Rectangle){ 1050, 350, 66, 32 }, "Quitar", C_GREEN, 14, 1);
+            int b_edit = button((Rectangle){ 1120, 350, 60, 32 }, "Editar", C_BLUE, 14, 1);
+            int b_del = button((Rectangle){ 1184, 350, 64, 32 }, "Apagar", C_GRAY, 14, 1);
+            if (b_val) start_progress(g_sel_goal);
+            else if (b_paid) g_gpending_paid = g_sel_goal;
+            else if (b_edit) { if (sg) start_goal_edit(sg); }
+            else if (b_del) g_gpending_delete = g_sel_goal;
+        } else {
+            int b_val = button((Rectangle){ 976, 350, 86, 32 }, "+ Valor", accent, 14, 1);
+            int b_edit = button((Rectangle){ 1070, 350, 80, 32 }, "Editar", C_BLUE, 14, 1);
+            int b_del = button((Rectangle){ 1158, 350, 86, 32 }, "Apagar", C_GRAY, 14, 1);
+            if (b_val) start_progress(g_sel_goal);
+            else if (b_edit) { if (sg) start_goal_edit(sg); }
+            else if (b_del) g_gpending_delete = g_sel_goal;
+        }
     } else {
         draw_text("Clique numa meta para ver as ações.", 976, 342, 12, C_MUTED);
         draw_text("Lançamentos com a categoria igual ao nome da", 976, 358, 12, C_MUTED);
@@ -2080,11 +2594,16 @@ static void draw_entries_panel(void)
         int yes = button((Rectangle){ 1126, 674, 56, 30 }, "Sim", C_RED, 14, 1);
         int no = button((Rectangle){ 1190, 674, 56, 30 }, "Não", C_GRAY, 14, 1);
         if (yes) {
-            int removed = 0;
+            int removed = 0, day = 0;
+            Entry old;
+            int have_old = db_entry_get(g_db, g_epending_delete, &old) == 0;
+            if (have_old) date_to_days(old.date, &day);
             if (g_editing_id == g_epending_delete) cancel_edit();
             if (db_delete(g_db, g_epending_delete, &removed) == 0) set_msg("Lançamento apagado.", C_MUTED);
             g_sel_entry = 0;
             g_epending_delete = 0;
+            reload_goals();
+            if (have_old) reallocate_from(day);
             reload_goals();
             reload();
         } else if (no) {
@@ -2233,6 +2752,7 @@ static void draw_progress_panel(void)
         if (in_view && CheckCollisionPointRec(m, card) && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) {
             g_sel_goal = (g_sel_goal == gl->id) ? 0 : gl->id;
             g_gpending_delete = 0;
+            g_gpending_paid = 0;
             if (g_gprogress_id) cancel_progress();
         }
     }
@@ -2327,6 +2847,7 @@ int main(void)
     reset_form();
     reload();
     reload_goals();
+    migrate_entry_progress();
     sync_linked_entries();
 
     while (!WindowShouldClose()) {

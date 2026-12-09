@@ -98,9 +98,11 @@ int64_t plan_amount(const Goal *g, int today, int from, int to)
     start_of_day = p.remaining + p.done_today;
     if (start_of_day <= 0) return 0;
 
-    /* hoje: a meta fixa do dia */
+    /* hoje: a meta fixa do dia. Quando o período vai além de hoje (total do mês/ano),
+     * conta só o que ainda falta da meta de hoje, para o total não passar do que resta. */
     if (a == today) {
-        total += p.per_day;
+        total += (to > today) ? (p.per_day > p.done_today ? p.per_day - p.done_today : 0)
+                              : p.per_day;
         a++;
     }
 
@@ -177,8 +179,10 @@ static int hist_walk(const Goal *g, int today, int last_day,
     if (created > today) created = today;
     if (last_day > today) last_day = today;
 
-    /* o que a meta já tinha antes de qualquer registro diário (valor inicial informado) */
-    for (int i = 0; i < nlog; i++) total_log += log_cents[i];
+    /* o que a meta já tinha antes de qualquer registro diário (valor inicial informado).
+     * Registros anteriores ao início continuam contando: entram no valor inicial. */
+    for (int i = 0; i < nlog; i++)
+        if (log_day[i] >= created) total_log += log_cents[i];
     initial = g->done_cents - total_log;
     if (initial < 0) initial = 0;
 

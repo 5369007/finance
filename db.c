@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include "db.h"
 
 static void copy_text(char *dst, size_t size, const unsigned char *src)
@@ -46,6 +47,9 @@ int db_open(sqlite3 **db, const char *path)
         "  date    TEXT    NOT NULL,"
         "  target  INTEGER NOT NULL,"
         "  PRIMARY KEY (goal_id, date)"
+        ");"
+        "CREATE TABLE IF NOT EXISTS day_done ("
+        "  date TEXT PRIMARY KEY"
         ");";
 
     if (sqlite3_exec(*db, schema, NULL, NULL, NULL) != SQLITE_OK)
@@ -202,6 +206,26 @@ int db_month_total(sqlite3 *db, const char *ym, int kind, int64_t *out)
     return 0;
 }
 
+int db_day_total(sqlite3 *db, const char *date, int kind, int64_t *out)
+{
+    sqlite3_stmt *st;
+    const char *sql =
+        "SELECT COALESCE(SUM(amount_cents), 0) FROM entries "
+        "WHERE date = ? AND kind = ?;";
+
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return 1;
+
+    sqlite3_bind_text(st, 1, date, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(st, 2, kind);
+
+    *out = 0;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        *out = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return 0;
+}
+
 /* ---------- metas e dívidas ---------- */
 
 int db_goal_add(sqlite3 *db, const Goal *g)
@@ -289,10 +313,11 @@ int db_goal_delete(sqlite3 *db, int id, int *removed)
 int db_goal_add_progress(sqlite3 *db, int id, int64_t cents, const char *date, int entry_id, int *updated)
 {
     sqlite3_stmt *st;
-    int rc;
+    int rc, own_tx;
 
     *updated = 0;
-    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
+    own_tx = sqlite3_get_autocommit(db);        /* se já há uma transação (migração), usa a dela */
+    if (own_tx && sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
         return 1;
 
     if (sqlite3_prepare_v2(db, "UPDATE goals SET done_cents = done_cents + ? WHERE id = ?;",
@@ -306,7 +331,7 @@ int db_goal_add_progress(sqlite3 *db, int id, int64_t cents, const char *date, i
         goto fail;
 
     if (sqlite3_changes(db) == 0) {                 /* a meta não existe mais */
-        sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        if (own_tx) sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
         return 0;
     }
 
@@ -332,13 +357,13 @@ int db_goal_add_progress(sqlite3 *db, int id, int64_t cents, const char *date, i
     if (rc != SQLITE_DONE)
         goto fail;
 
-    if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
+    if (own_tx && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
         goto fail;
     *updated = 1;
     return 0;
 
 fail:
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    if (own_tx) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
     return 1;
 }
 
@@ -431,11 +456,12 @@ int db_entry_has_progress(sqlite3 *db, int entry_id, int *has)
 int db_entry_progress_clear(sqlite3 *db, int entry_id)
 {
     sqlite3_stmt *st;
-    int rc;
+    int rc, own_tx;
 
     if (entry_id <= 0)
         return 0;
-    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
+    own_tx = sqlite3_get_autocommit(db);        /* se já há uma transação, usa a dela */
+    if (own_tx && sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
         return 1;
 
     /* as metas guardadas dos dias depois do que este lançamento tinha somado deixam de valer */
@@ -473,11 +499,105 @@ int db_entry_progress_clear(sqlite3 *db, int entry_id)
     if (rc != SQLITE_DONE)
         goto fail;
 
-    return sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK ? 0 : 1;
+    if (own_tx && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK)
+        goto fail;
+    return 0;
 
 fail:
-    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    if (own_tx) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
     return 1;
+}
+
+/* Tira dos totais tudo o que veio de lançamentos (entry_id > 0), preservando o que foi
+ * registrado à mão ("+ Valor" e "Já alcançado"), e apaga as metas diárias guardadas para
+ * que o histórico seja recalculado. Usado uma vez para redistribuir receitas entre metas e dívidas. */
+int db_reset_entry_progress(sqlite3 *db)
+{
+    if (sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
+        return 1;
+
+    if (sqlite3_exec(db,
+            "UPDATE goals SET done_cents = MAX(0, done_cents - COALESCE("
+            "  (SELECT SUM(cents) FROM goal_log WHERE goal_id = goals.id AND entry_id > 0), 0));"
+            "DELETE FROM goal_log WHERE entry_id > 0;"
+            "DELETE FROM goal_day;"
+            "DELETE FROM day_done;",
+            NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return 1;
+    }
+
+    return sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK ? 0 : 1;
+}
+
+int db_day_done_get(sqlite3 *db, const char *date, int *done)
+{
+    sqlite3_stmt *st;
+
+    *done = 0;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM day_done WHERE date = ?;", -1, &st, NULL) != SQLITE_OK)
+        return 1;
+    sqlite3_bind_text(st, 1, date, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) *done = 1;
+    sqlite3_finalize(st);
+    return 0;
+}
+
+int db_day_done_set(sqlite3 *db, const char *date)
+{
+    sqlite3_stmt *st;
+    int rc;
+
+    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO day_done (date) VALUES (?);", -1, &st, NULL) != SQLITE_OK)
+        return 1;
+    sqlite3_bind_text(st, 1, date, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : 1;
+}
+
+int db_entry_get(sqlite3 *db, int id, Entry *out)
+{
+    sqlite3_stmt *st;
+    const char *sql =
+        "SELECT id, date, category, description, amount_cents, kind FROM entries WHERE id = ?;";
+
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        return 1;
+    sqlite3_bind_int(st, 1, id);
+    if (sqlite3_step(st) != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        return 1;
+    }
+    out->id = sqlite3_column_int(st, 0);
+    copy_text(out->date, sizeof out->date, sqlite3_column_text(st, 1));
+    copy_text(out->category, sizeof out->category, sqlite3_column_text(st, 2));
+    copy_text(out->description, sizeof out->description, sqlite3_column_text(st, 3));
+    out->amount_cents = sqlite3_column_int64(st, 4);
+    out->kind = sqlite3_column_int(st, 5);
+    sqlite3_finalize(st);
+    return 0;
+}
+
+int db_user_version(sqlite3 *db, int *version)
+{
+    sqlite3_stmt *st;
+
+    *version = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, NULL) != SQLITE_OK)
+        return 1;
+    if (sqlite3_step(st) == SQLITE_ROW)
+        *version = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return 0;
+}
+
+int db_set_user_version(sqlite3 *db, int version)
+{
+    char sql[64];
+
+    snprintf(sql, sizeof sql, "PRAGMA user_version = %d;", version);
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : 1;
 }
 
 int db_progress_by_day(sqlite3 *db, const char *ym, int64_t gain[32], int64_t debt[32])

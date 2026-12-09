@@ -47,6 +47,7 @@ int db_delete(sqlite3 *db, int id, int *removed);
 int db_list_month(sqlite3 *db, const char *ym, EntryCb cb, void *user);
 int db_totals_by_category(sqlite3 *db, const char *ym, int kind, CategoryCb cb, void *user);
 int db_month_total(sqlite3 *db, const char *ym, int kind, int64_t *out);
+int db_day_total(sqlite3 *db, const char *date, int kind, int64_t *out);
 
 int db_goal_add(sqlite3 *db, const Goal *g);
 int db_goal_update(sqlite3 *db, const Goal *g, int *updated);
@@ -62,6 +63,16 @@ int db_goal_unlink_entries_before(sqlite3 *db, int goal_id, const char *date);
 int db_entry_has_progress(sqlite3 *db, int entry_id, int *has);
 /* Desfaz os valores que um lançamento (receita) tinha somado às metas. */
 int db_entry_progress_clear(sqlite3 *db, int entry_id);
+/* Refaz do zero o que os lançamentos somaram (mantém os valores registrados à mão). */
+int db_reset_entry_progress(sqlite3 *db);
+/* Dias cujos lançamentos já foram distribuídos (para não redistribuir a cada abertura). */
+int db_day_done_get(sqlite3 *db, const char *date, int *done);
+int db_day_done_set(sqlite3 *db, const char *date);
+/* Lançamento por id (usado para saber a data antiga ao editar). */
+int db_entry_get(sqlite3 *db, int id, Entry *out);
+/* Versão do banco, usada para rodar a migração uma única vez. */
+int db_user_version(sqlite3 *db, int *version);
+int db_set_user_version(sqlite3 *db, int version);
 /* Feito em cada dia de um mês ("AAAA-MM"), somando as metas de ganho e as dívidas em separado. Índice = dia do mês. */
 int db_progress_by_day(sqlite3 *db, const char *ym, int64_t gain[32], int64_t debt[32]);
 /* Id do último lançamento ou meta inserido. */
