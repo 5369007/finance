@@ -1256,8 +1256,6 @@ static int read_goal_form(Goal *gl)
     return 0;
 }
 
-static void sync_linked_entries(void);
-
 static void save_goal(void)
 {
     Goal gl;
@@ -1290,7 +1288,7 @@ static void save_goal(void)
     }
     reset_goal_form();
     g_focus = -1;
-    reload_goals();
+    /* sync_linked_entries j? recarrega as metas no final; um reload antes ? redundante */
     sync_linked_entries();
 }
 

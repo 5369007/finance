@@ -14,6 +14,12 @@ int db_open(sqlite3 **db, const char *path)
     if (sqlite3_open(path, db) != SQLITE_OK)
         return 1;
 
+    /* WAL + synchronous NORMAL: grava??es muito mais r?pidas (menos fsync) e sem travar a UI.
+     * busy_timeout evita falha imediata se houver lock moment?neo. */
+    sqlite3_exec(*db, "PRAGMA busy_timeout=5000;", NULL, NULL, NULL);
+    sqlite3_exec(*db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
+    sqlite3_exec(*db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+
     const char *schema =
         "CREATE TABLE IF NOT EXISTS entries ("
         "  id           INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -111,24 +117,36 @@ int db_update(sqlite3 *db, const Entry *e, int *updated)
 int db_delete(sqlite3 *db, int id, int *removed)
 {
     sqlite3_stmt *st;
+    int rc, own_tx;
 
-    db_entry_progress_clear(db, id);     /* se era uma receita, tira o que ela tinha somado às metas */
-    if (sqlite3_prepare_v2(db, "DELETE FROM entries WHERE id = ?;", -1, &st, NULL) != SQLITE_OK)
+    /* uma transa??o s?: limpa o progresso ligado ao lan?amento e apaga o lan?amento.
+     * Sem transa??o expl?cita cada comando vira um autocommit (fsync) separado, o que
+     * deixa a grava??o/dele??o lenta e faz o app "congelar" por instantes. */
+    own_tx = sqlite3_get_autocommit(db);
+    if (own_tx && sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) != SQLITE_OK)
         return 1;
+
+    if (db_entry_progress_clear(db, id) != 0) { /* usa a transa??o aberta */
+        if (own_tx) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return 1;
+    }
+    if (sqlite3_prepare_v2(db, "DELETE FROM entries WHERE id = ?;", -1, &st, NULL) != SQLITE_OK) {
+        if (own_tx) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return 1;
+    }
 
     sqlite3_bind_int(st, 1, id);
-    int rc = sqlite3_step(st);
+    rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (rc != SQLITE_DONE)
+    if (rc != SQLITE_DONE) {
+        if (own_tx) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         return 1;
+    }
 
-    /* changes() informa se o id realmente existia */
-    sqlite3_stmt *ch;
-    *removed = 0;
-    if (sqlite3_prepare_v2(db, "SELECT changes();", -1, &ch, NULL) == SQLITE_OK) {
-        if (sqlite3_step(ch) == SQLITE_ROW)
-            *removed = sqlite3_column_int(ch, 0);
-        sqlite3_finalize(ch);
+    *removed = sqlite3_changes(db);
+    if (own_tx && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return 1;
     }
     return 0;
 }
